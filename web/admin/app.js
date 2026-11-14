@@ -181,7 +181,10 @@ async function enterApp() {
   // 角色导航
   $$('#nav .nav-btn').forEach(b => {
     const need = b.dataset.role;
-    b.style.display = (need && !need.split(',').includes(state.user.role)) ? 'none' : '';
+    const perm = b.dataset.perm;
+    let hide = !!(need && !need.split(',').includes(state.user.role));
+    if (perm && !can(perm)) hide = true;   // 细粒度授权（如「价格库」）
+    b.style.display = hide ? 'none' : '';
   });
   state.stages = await api('GET', '/stages');
   await loadCreditBalance();
@@ -525,6 +528,10 @@ async function renderQuote() {
         <div class="section">
           <h3>② 上传 / 粘贴方案清单</h3>
           <div class="hint">每行一项：<b>名称[,规格][,数量][,单价]</b>。示例：<code>造型黑松,H1.5m,2</code> 或 <code>绣球 2加仑 5</code>。系统自动匹配价格库带出单价，未填数量默认 1。</div>
+          ${can('price') ? `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 12px;margin:0 0 10px;border:1px solid var(--border);border-radius:8px;background:var(--green-50);font-size:12px;color:var(--muted)">
+            <span>💡 清单单价来自<b>价格库</b>，价格有变动可直接在这里维护</span>
+            <button class="btn sm" id="qEditPrices">💰 价格库 · 编辑 / 批量上传</button>
+          </div>` : ''}
           <textarea id="qPaste" class="q-paste" placeholder="造型黑松,H1.5m,2&#10;绣球,2加仑,5&#10;防腐木地板,,8&#10;自动滴灌系统,,1&#10;营养种植土,,6"></textarea>
           <div class="q-paste-actions">
             <label class="btn sm ghost file-btn">⬆ 上传CSV/TXT<input type="file" id="qFile" accept=".csv,.txt" hidden></label>
@@ -574,6 +581,8 @@ async function renderQuote() {
       </div>
     </div>`;
   $('#qCustomer').addEventListener('change', onQuoteCustomerChange);
+  const qep = $('#qEditPrices');
+  if (qep) qep.addEventListener('click', () => switchView('prices'));
   $('#qFile').addEventListener('change', onQuoteFile);
   $('#qParse').addEventListener('click', onQuoteParse);
   $('#qAddRow').addEventListener('click', () => { q.items.push({ category: state.categories[0]||'植物-其他', name:'', spec:'', unit:'项', qty:1, cost_price:0, unit_price:0, matched:true }); renderQuoteItems(); });
@@ -1049,12 +1058,22 @@ async function renderPrices() {
   state.categories = await api('GET', '/prices/categories');
   state.settings = await api('GET', '/settings');
   const cats = state.categories;
+  const canEdit = can('price');
   const app = $('#app');
   app.innerHTML = `
     <div class="toolbar">
       <b style="color:var(--green-900)">报价价格库（${state.prices.length} 项）</b>
       <div class="spacer"></div>
-      <button class="btn sm" id="prNew">+ 新增价格项</button>
+      ${canEdit ? `
+        <button class="btn sm ghost" id="prBackQuote">← 返回报价台</button>
+        <button class="btn sm ghost" id="prTpl">⬇ 下载导入模板</button>
+        <label class="btn sm ghost file-btn" style="cursor:pointer">⬆ 批量上传价格表<input type="file" id="prFile" accept=".csv,.txt,.xlsx,.xlsm" hidden></label>
+        <button class="btn sm" id="prNew">+ 新增价格项</button>` : '<span class="hint" style="padding:6px 10px">只读：当前账号未开启「价格库管理」授权</span>'}
+    </div>
+    <div class="section" style="padding:14px 20px">
+      <div style="font-weight:600;color:var(--green-800);margin-bottom:8px">📥 批量上传价格表 · 后台维护</div>
+      <div class="hint" style="margin:0">支持 <b>CSV / TXT / Excel(.xlsx)</b>。表头列：<code>类别,名称,规格,单位,成本价,参考售价,备注</code>（可只填名称 + 参考售价）。重复项按「类别+名称+规格」自动<b>更新</b>已有价格，不会重复新增；调价后重新上传同一张表即可。建议先「⬇ 下载导入模板」。</div>
+      <div id="prImportResult" style="margin-top:8px">${state._priceImportResult || ''}</div>
     </div>
     <div class="section q-params" style="max-width:640px">
       <h3>公式参数（影响自动报价）</h3>
@@ -1071,11 +1090,16 @@ async function renderPrices() {
         ${state.prices.map(p=>`<tr data-pid="${p.id}">
           <td>${esc(p.category)}</td><td><b>${esc(p.name)}</b></td><td>${esc(p.spec||'')}</td>
           <td>${esc(p.unit||'')}</td><td>¥${fmt(p.cost_price)}</td><td>¥${fmt(p.unit_price)}</td>
-          <td><button class="btn sm ghost" data-edit="${p.id}">编辑</button> <button class="btn sm ghost" data-delp="${p.id}">删除</button></td>
+          <td>${canEdit ? '<button class="btn sm ghost" data-edit="' + p.id + '">编辑</button> <button class="btn sm ghost" data-delp="' + p.id + '">删除</button>' : '—'}</td>
         </tr>`).join('')}
       </tbody>
     </table>`;
-  $('#prNew').addEventListener('click', () => editPrice(null, cats));
+  if (canEdit) {
+    $('#prNew').addEventListener('click', () => editPrice(null, cats));
+    $('#prBackQuote').addEventListener('click', () => switchView('quote'));
+    $('#prTpl').addEventListener('click', downloadPriceTemplate);
+    $('#prFile').addEventListener('change', importPriceFile);
+  }
   $('#saveSettings').addEventListener('click', async () => {
     await api('PUT', '/settings', {
       design_fee_per_sqm: $('#sPerSqm').value, design_fee_min: $('#sMin').value,
@@ -1089,6 +1113,57 @@ async function renderPrices() {
     await api('DELETE', '/prices/' + b.dataset.delp); state.prices = []; toast('已删除'); renderPrices();
   }));
 }
+
+// 下载 CSV 导入模板（带 BOM，Excel 直接打开不乱码）
+function downloadPriceTemplate() {
+  const csv = '\ufeff' + [
+    '类别,名称,规格,单位,成本价,参考售价,备注',
+    '植物-乔木,造型黑松,H1.5m,株,1200,1800,',
+    '植物-花灌木,绣球,2加仑,盆,35,68,',
+    '资材-防腐木,防腐木地板,,㎡,180,260,',
+    '园艺资材,营养种植土,,袋,18,35,'
+  ].join('\r\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = '价格库导入模板.csv';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  toast('模板已下载，填好后用「⬆ 批量上传价格表」上传');
+}
+
+// 上传价格表 → 后端解析 CSV/TXT/XLSX 并 upsert
+async function importPriceFile(e) {
+  const input = e.target;
+  const f = input.files && input.files[0];
+  if (!f) return;
+  const ext = (f.name.split('.').pop() || '').toLowerCase();
+  if (!['csv', 'txt', 'xlsx', 'xlsm'].includes(ext)) {
+    toast('请选择 CSV / TXT / Excel(.xlsx) 文件');
+    input.value = '';
+    return;
+  }
+  toast('正在导入 ' + f.name + ' ...');
+  try {
+    const b64 = await readFileAsDataURL(f);
+    const r = await api('POST', '/prices/import', { filename: f.name, data: b64 });
+    if (r.error) {
+      state._priceImportResult = `<div class="hint" style="background:#fff0f0;color:#a33">❌ 导入失败：${esc(r.error)}</div>`;
+      toast('导入失败：' + r.error);
+    } else {
+      state._priceImportResult = `<div class="hint" style="background:#eef7ea;color:var(--green-800)">✅ 导入完成：<b>新增 ${r.added} 项</b> · <b>更新 ${r.updated} 项</b> · 跳过空行 ${r.skipped} 项（共读取 ${r.total} 行）。报价台价格已同步刷新。</div>`;
+      // 报价台缓存的是旧价格，清空后下次进入会重新拉
+      state.prices = []; state.categories = [];
+      toast(`导入完成：新增 ${r.added} / 更新 ${r.updated}`);
+    }
+    renderPrices();
+  } catch (err) {
+    toast('导入失败：' + (err && err.message ? err.message : String(err)));
+  } finally {
+    input.value = '';  // 允许重复上传同一文件
+  }
+}
+
 function editPrice(p, cats) {
   const isNew = !p; p = p || { category: cats[0]||'植物-乔木', name:'', spec:'', unit:'株', unit_price:0 };
   openDrawer();

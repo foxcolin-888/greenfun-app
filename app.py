@@ -1123,6 +1123,75 @@ def norm(s):
     return re.sub(r"[\s\(\)（）·、,，]", "", (s or "")).lower()
 
 
+def _xlsx_col_index(letters):
+    """Excel 列字母转 0 基下标：A→0, Z→25, AA→26"""
+    n = 0
+    for ch in letters:
+        n = n * 26 + (ord(ch.upper()) - 64)
+    return n - 1
+
+
+def parse_price_table(filename, raw):
+    """把 CSV / TXT / XLSX 解析成二维字符串表（纯标准库，无第三方依赖）"""
+    fn = (filename or "").lower()
+    if fn.endswith((".xlsx", ".xlsm")):
+        import zipfile
+        import xml.etree.ElementTree as ET
+        z = zipfile.ZipFile(io.BytesIO(raw))
+        ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+        shared = []
+        if "xl/sharedStrings.xml" in z.namelist():
+            root = ET.fromstring(z.read("xl/sharedStrings.xml"))
+            for si in root.findall(ns + "si"):
+                shared.append("".join(t.text or "" for t in si.iter(ns + "t")))
+        sheets = sorted(n for n in z.namelist()
+                        if re.match(r"xl/worksheets/sheet\d+\.xml$", n))
+        if not sheets:
+            raise ValueError("Excel 文件中没有找到工作表")
+        root = ET.fromstring(z.read(sheets[0]))
+        out = []
+        for row in root.iter(ns + "row"):
+            cells = {}
+            maxi = -1
+            for c in row.findall(ns + "c"):
+                m = re.match(r"([A-Z]+)", c.get("r", "") or "")
+                if not m:
+                    continue
+                i = _xlsx_col_index(m.group(1))
+                t = c.get("t")
+                v = c.find(ns + "v")
+                inline = c.find(ns + "is")
+                if t == "s" and v is not None and v.text:
+                    try:
+                        val = shared[int(v.text)]
+                    except Exception:
+                        val = ""
+                elif t == "inlineStr" and inline is not None:
+                    val = "".join(x.text or "" for x in inline.iter(ns + "t"))
+                elif v is not None:
+                    val = v.text or ""
+                else:
+                    val = ""
+                cells[i] = val
+                maxi = max(maxi, i)
+            out.append([cells.get(i, "") for i in range(maxi + 1)])
+        z.close()
+        return out
+
+    text = None
+    for enc in ("utf-8-sig", "utf-8", "gbk", "gb18030"):
+        try:
+            text = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        raise ValueError("文件编码无法识别，请另存为 UTF-8 或 GBK 的 CSV")
+    first = next((l for l in text.splitlines() if l.strip()), "")
+    delim = "\t" if "\t" in first else ("," if "," in first else ("，" if "，" in first else ","))
+    return list(csv.reader(io.StringIO(text), delimiter=delim))
+
+
 def match_price_item(name, price_items):
     """在价格库中找最优匹配：精确 > 名称包含 > 词包含"""
     n = norm(name)
@@ -1697,16 +1766,20 @@ class Handler(BaseHTTPRequestHandler):
                     if method == "PUT":
                         return self._json(self._save_stage(cid, int(parts[5]), body, u))
 
-        # 价格库（管理员/店长可写）
+        # 价格库（按账号「价格库管理」授权，管理员恒有；未授权时沿用角色默认）
+        if path == "/api/prices/import" and method == "POST":
+            if not has_perm(u, "price"):
+                return self._json({"error": "无权限：当前账号未开启「价格库管理」授权"}, 403)
+            return self._json(self._import_prices(body))
         if path == "/api/prices" and method == "POST":
-            if u["role"] not in ("admin", "manager"):
-                return self._json({"error": "无权限"}, 403)
+            if not has_perm(u, "price"):
+                return self._json({"error": "无权限：当前账号未开启「价格库管理」授权"}, 403)
             return self._json(self._create_price(body), 201)
         if path.startswith("/api/prices/"):
             parts = path.split("/")
             if len(parts) == 4 and parts[3].isdigit():
-                if u["role"] not in ("admin", "manager"):
-                    return self._json({"error": "无权限"}, 403)
+                if not has_perm(u, "price"):
+                    return self._json({"error": "无权限：当前账号未开启「价格库管理」授权"}, 403)
                 pid = int(parts[3])
                 if method == "PUT":
                     return self._json(self._update_price(pid, body))
@@ -2095,6 +2168,89 @@ class Handler(BaseHTTPRequestHandler):
         conn.commit()
         conn.close()
         return {"ok": True}
+
+    # 价格表批量上传：表头别名（中英文都认），识别不到表头时按固定列顺序兜底
+    PRICE_HEADER_ALIASES = {
+        "类别": "category", "分类": "category", "category": "category", "类型": "category",
+        "名称": "name", "品名": "name", "商品名称": "name", "name": "name", "名称*": "name",
+        "规格": "spec", "型号": "spec", "spec": "spec",
+        "单位": "unit", "unit": "unit",
+        "成本价": "cost_price", "成本": "cost_price", "进价": "cost_price",
+        "成本价(元)": "cost_price", "cost_price": "cost_price", "cost": "cost_price",
+        "参考售价": "unit_price", "售价": "unit_price", "销售价": "unit_price",
+        "单价": "unit_price", "参考售价(元)": "unit_price",
+        "unit_price": "unit_price", "price": "unit_price",
+        "备注": "notes", "notes": "notes",
+    }
+
+    def _import_prices(self, body):
+        """批量导入价格表：CSV/TXT/XLSX → 按「类别+名称+规格」有则更新、无则新增"""
+        filename = body.get("filename") or ""
+        data = body.get("data") or ""
+        try:
+            b64 = data.split(",", 1)[1] if "," in data else data
+            raw = base64.b64decode(b64)
+        except Exception:
+            return {"error": "文件数据无法解析"}
+        if not raw:
+            return {"error": "文件内容为空"}
+        if len(raw) > 8 * 1024 * 1024:
+            return {"error": "文件过大（上限 8MB）"}
+        try:
+            rows = parse_price_table(filename, raw)
+        except Exception as e:
+            return {"error": "解析失败：%s" % e}
+        rows = [r for r in rows if any(str(x).strip() for x in r)]
+        if not rows:
+            return {"error": "没有读到任何数据行"}
+
+        def hkey(s):
+            return re.sub(r"[\s\*\(\)（）元¥￥]", "", str(s or "").strip().lower())
+
+        aliases = self.PRICE_HEADER_ALIASES
+        mapped = [aliases.get(hkey(x)) for x in rows[0]]
+        has_header = "name" in mapped and any(k in mapped for k in ("unit_price", "cost_price"))
+        header = mapped if has_header else ["category", "name", "spec", "unit",
+                                           "cost_price", "unit_price", "notes"]
+        data_rows = rows[1:] if has_header else rows
+
+        added = updated = skipped = 0
+        conn = get_db()
+        t = now_str()
+        try:
+            for row in data_rows:
+                vals = {}
+                for i, key in enumerate(header):
+                    if key and i < len(row):
+                        vals[key] = str(row[i]).strip()
+                name = vals.get("name") or ""
+                if not name:
+                    skipped += 1
+                    continue
+                cat = vals.get("category") or "植物-其他"
+                spec = vals.get("spec") or ""
+                unit = vals.get("unit") or "项"
+                up = to_float(vals.get("unit_price"), 0)
+                cp = to_float(vals.get("cost_price"), up)
+                notes = vals.get("notes") or ""
+                r = conn.execute(
+                    "SELECT id FROM price_items WHERE active=1 AND category=? AND name=? AND spec=?",
+                    (cat, name, spec)).fetchone()
+                if r:
+                    conn.execute("UPDATE price_items SET unit=?, unit_price=?, cost_price=?, notes=?, updated_at=? WHERE id=?",
+                                 (unit, up, cp, notes, t, r["id"]))
+                    updated += 1
+                else:
+                    conn.execute("INSERT INTO price_items (category,name,spec,unit,unit_price,cost_price,notes,active,updated_at) VALUES (?,?,?,?,?,?,?,1,?)",
+                                 (cat, name, spec, unit, up, cp, notes, t))
+                    added += 1
+            conn.commit()
+        finally:
+            conn.close()
+        if added == 0 and updated == 0:
+            return {"error": "未导入任何价格项（读取 %d 行）：请检查是否含「名称」列、表头是否正确" % len(data_rows)}
+        return {"ok": True, "added": added, "updated": updated, "skipped": skipped,
+                "total": len(data_rows), "has_header": has_header}
 
     def _update_settings(self, body):
         conn = get_db()
