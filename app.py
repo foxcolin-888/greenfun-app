@@ -646,6 +646,7 @@ def init_db():
         payment_method TEXT DEFAULT '',
         sales_amount2 REAL DEFAULT 0,
         payment_method2 TEXT DEFAULT '',
+        recharge_payment_method TEXT DEFAULT '',
         customer_name TEXT DEFAULT '',
         note TEXT DEFAULT '',
         created_by TEXT DEFAULT '',
@@ -963,6 +964,7 @@ def _migrate_schema(conn):
     # 门店销售：第二组「销售收入金额 / 收款方式」（一单拆两种收款方式时使用）
     add_col("daily_sales", "sales_amount2", "REAL", 0)
     add_col("daily_sales", "payment_method2", "TEXT", "")
+    add_col("daily_sales", "recharge_payment_method", "TEXT", "")
     # 员工账号「权限选择授权」：账号级细粒度权限（JSON 数组），为空时回落角色默认
     add_col("users", "permissions", "TEXT", "")
     # 积分系统（表级迁移）
@@ -3868,9 +3870,9 @@ def _sales_create(body, user=None):
             pass
     cur = conn.execute("""
         INSERT INTO daily_sales (sale_date, category, product_name, photo_url, photo_urls, price_note,
-            recharge_amount, sales_amount, payment_method, sales_amount2, payment_method2,
+            recharge_amount, recharge_payment_method, sales_amount, payment_method, sales_amount2, payment_method2,
             customer_name, note, created_by, created_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     """, (
         body.get("sale_date", t[:10]),
         body.get("category", ""),
@@ -3879,6 +3881,7 @@ def _sales_create(body, user=None):
         photo_urls,
         body.get("price_note", ""),
         to_float(body.get("recharge_amount")),
+        body.get("recharge_payment_method", ""),
         to_float(body.get("sales_amount")),
         body.get("payment_method", ""),
         to_float(body.get("sales_amount2")),
@@ -3900,7 +3903,7 @@ def _sales_update(sid, body):
     fields = []
     values = []
     for k in ("sale_date","category","product_name","photo_url","photo_urls","price_note",
-              "recharge_amount","sales_amount","payment_method","sales_amount2","payment_method2",
+              "recharge_amount","recharge_payment_method","sales_amount","payment_method","sales_amount2","payment_method2",
               "customer_name","note"):
         if k in body:
             fields.append(f"{k}=?")
@@ -4058,7 +4061,10 @@ function cardHtml(s, copyIdx){
   rows += rowHtml('收入类别', esc(s.category || '-'), false);
   rows += rowHtml('商品名称', esc(s.product_name || '-'), false);
   rows += rowHtml('价格/折扣', esc(s.price_note || '-'), false);
-  if ((Number(s.recharge_amount) || 0) > 0) rows += rowHtml('充值金额', money(s.recharge_amount), true);
+  if ((Number(s.recharge_amount) || 0) > 0) {
+    rows += rowHtml('充值金额', money(s.recharge_amount), true);
+    if (s.recharge_payment_method) rows += rowHtml('充值收款方式', esc(s.recharge_payment_method), false);
+  }
   var sa2 = Number(s.sales_amount2) || 0;
   if (sa2 > 0){
     // 一单拆两种收款方式：分两行列出，各自对应收款方式
@@ -4224,6 +4230,7 @@ def _sales_print_batch_html(ids):
             "product_name": s.get("product_name") or "",
             "price_note": s.get("price_note") or "",
             "recharge_amount": float(s.get("recharge_amount") or 0),
+            "recharge_payment_method": s.get("recharge_payment_method") or "",
             "sales_amount": float(s.get("sales_amount") or 0),
             "payment_method": s.get("payment_method") or "",
             "sales_amount2": float(s.get("sales_amount2") or 0),
@@ -4270,6 +4277,9 @@ def _sales_receipt_html(sid):
     if recharge_amt > 0:
         recharge_row = ('<tr><th class="r">充值金额</th><td class="r">'
                         + "&yen;" + ("%.2f" % recharge_amt) + "</td></tr>")
+        if s.get("recharge_payment_method"):
+            recharge_row += ('<tr><th>充值收款方式</th><td>'
+                             + esc(s.get("recharge_payment_method")) + '</td></tr>')
     photo_row = ""
     photos = s.get("photo_urls") or []
     if photos:
