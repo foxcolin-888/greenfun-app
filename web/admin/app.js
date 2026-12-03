@@ -2480,6 +2480,7 @@ async function renderSales() {
       <button class="btn sm amber" id="sfWeekly">📊 本周汇总</button>
       <button class="btn sm amber" id="sfMonthly">📅 本月汇总</button>
       <button class="btn sm ghost" id="sfToggleGroups" title="收起每日登记明细，一屏直接看到汇总">⊟ 收起明细</button>
+      <button class="btn sm ghost" id="sfExport" title="按月份与收入类别导出销售明细表">📤 导出月度表</button>
     </div>
     <div id="salesList"></div>
     <div id="weeklyPanel" style="display:none"></div>
@@ -2501,6 +2502,7 @@ async function renderSales() {
   // 批量打印：勾选多张单子 → 一张纸打印多张
   $('#sfBatchPrint').addEventListener('click', batchPrintSales);
   $('#sfToggleGroups').addEventListener('click', toggleAllGroups);
+  $('#sfExport').addEventListener('click', openSalesExport);
   // 点日期分组行 → 收起/展开当天明细（数字列很长时不至于一直滑）
   $('#salesList').addEventListener('click', e => {
     const g = e.target.closest && e.target.closest('tr.sales-date-group');
@@ -2664,6 +2666,47 @@ function updateSalesSelCount() {
     const total = document.querySelectorAll('.sales-sel').length;
     all.checked = total > 0 && n === total;
   }
+}
+
+// 月度销售明细导出：月份 + 收入类别双筛选，CSV / Excel 两种格式
+function openSalesExport() {
+  const cats = state._salesCats || [];
+  const now = new Date();
+  const thisMonth = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0');
+  // 默认跟随列表当前查询的月份，没查过就用本月
+  const from = $('#sfDateFrom') ? $('#sfDateFrom').value : '';
+  const month = from && from.length >= 7 ? from.slice(0, 7) : thisMonth;
+  openDrawer();
+  $('#drawerPanel').innerHTML = `
+    <div class="dp-head"><h2>📤 导出月度销售明细</h2><button class="close" id="dClose">×</button></div>
+    <div class="dp-body"><div class="section">
+      <div class="grid">
+        <div class="field"><label>月份（留空=全部日期）</label><input type="month" id="seMonth" value="${esc(month)}"></div>
+        <div class="field"><label>收入类别</label><select id="seCat"><option value="">全部类别</option>${cats.map(c=>`<option value="${esc(c)}">${esc(c)}</option>`).join('')}</select></div>
+        <div class="field full"><label>文件格式</label><select id="seFmt"><option value="xlsx">Excel 工作簿（.xlsx）</option><option value="csv">CSV（Excel 可直接打开）</option></select></div>
+      </div>
+      <div class="hint" style="margin-top:12px">按所选<b>月份</b>与<b>收入类别</b>导出全部销售登记明细，包含充值金额与充值收款方式、两组销售收入与收款方式、客户、备注、商品图片链接等。留空月份则导出全部日期。</div>
+      <div style="margin-top:14px"><button class="btn" id="seGo">⬇ 下载数据表</button></div>
+    </div></div>`;
+  $('#dClose').addEventListener('click', closeDrawer);
+  $('#seGo').addEventListener('click', async () => {
+    const m = $('#seMonth').value;
+    const cat = $('#seCat').value;
+    const fmt = $('#seFmt').value;
+    const params = new URLSearchParams();
+    if (m) params.set('month', m);
+    if (cat) params.set('category', cat);
+    params.set('fmt', fmt);
+    const filename = `销售明细_${m || '全部'}${cat ? '_' + cat : ''}.${fmt}`;
+    toast('正在生成数据表...');
+    try {
+      await authedDownload('/sales/export?' + params.toString(), filename);
+      closeDrawer();
+      toast('已下载：' + filename);
+    } catch (err) {
+      toast('导出失败：' + (err && err.message ? err.message : String(err)));
+    }
+  });
 }
 
 function batchPrintSales() {

@@ -1194,6 +1194,72 @@ def parse_price_table(filename, raw):
     return list(csv.reader(io.StringIO(text), delimiter=delim))
 
 
+def _xml_escape(s):
+    return (str(s if s is not None else "")
+            .replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;").replace("'", "&apos;"))
+
+
+def _xlsx_col_letter(i):
+    s = ""
+    i += 1
+    while i:
+        i, rem = divmod(i - 1, 26)
+        s = chr(65 + rem) + s
+    return s
+
+
+def make_xlsx_bytes(headers, rows):
+    """纯标准库生成最小 .xlsx（inlineStr），用于销售明细导出"""
+    import zipfile
+    ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+
+    def row_xml(values, r):
+        cells = []
+        for i, v in enumerate(values):
+            ref = _xlsx_col_letter(i) + str(r)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                # 整数金额不要在 Excel 里显示成 1800.0
+                if isinstance(v, float) and v.is_integer():
+                    v = int(v)
+                cells.append('<c r="%s"><v>%s</v></c>' % (ref, v))
+            else:
+                cells.append('<c r="%s" t="inlineStr"><is><t xml:space="preserve">%s</t></is></c>'
+                             % (ref, _xml_escape(v)))
+        return '<row r="%d">%s</row>' % (r, "".join(cells))
+
+    all_rows = [list(headers)] + [list(r) for r in rows]
+    sheet = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+             '<worksheet xmlns="%s"><sheetData>%s</sheetData></worksheet>'
+             % (ns, "".join(row_xml(vals, i) for i, vals in enumerate(all_rows, 1))))
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml",
+                   '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                   '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                   '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                   '<Default Extension="xml" ContentType="application/xml"/>'
+                   '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+                   '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+                   '</Types>')
+        z.writestr("_rels/.rels",
+                   '<?xml version="1.0" encoding="UTF-8"?>'
+                   '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                   '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+                   '</Relationships>')
+        z.writestr("xl/workbook.xml",
+                   '<?xml version="1.0" encoding="UTF-8"?>'
+                   '<workbook xmlns="%s" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                   '<sheets><sheet name="销售明细" sheetId="1" r:id="rId1"/></sheets></workbook>' % ns)
+        z.writestr("xl/_rels/workbook.xml.rels",
+                   '<?xml version="1.0" encoding="UTF-8"?>'
+                   '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                   '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+                   '</Relationships>')
+        z.writestr("xl/worksheets/sheet1.xml", sheet)
+    return buf.getvalue()
+
+
 def match_price_item(name, price_items):
     """在价格库中找最优匹配：精确 > 名称包含 > 词包含"""
     n = norm(name)
@@ -1633,6 +1699,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(SALES_CATEGORIES)
         if path == "/api/sales/payments":
             return self._json(SALES_PAYMENT_METHODS)
+        # 销售明细按月导出（须排在 /api/sales/<id> 通用前缀之前）
+        if path == "/api/sales/export":
+            return self._sales_export()
         # 销售列表（支持 ?date_from=&date_to=&customer=&category=）
         if path == "/api/sales":
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
@@ -3626,6 +3695,63 @@ class Handler(BaseHTTPRequestHandler):
             md = f.read()
         return self._send(200, json.dumps({"file": fname, "html": md_to_html(md), "raw": md},
                                           ensure_ascii=False), "application/json; charset=utf-8")
+
+    def _sales_export(self):
+        """按月 + 收入类别导出销售登记明细（CSV / XLSX）"""
+        import calendar
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        month = (qs.get("month") or [""])[0].strip()
+        category = (qs.get("category") or [""])[0].strip()
+        fmt = (qs.get("fmt") or ["csv"])[0].strip().lower()
+        params = {}
+        if category:
+            params["category"] = category
+        if re.match(r"^\d{4}-\d{2}$", month):
+            y, m = int(month[:4]), int(month[5:])
+            params["date_from"] = month + "-01"
+            params["date_to"] = "%s-%02d" % (month, calendar.monthrange(y, m)[1])
+
+        rows = _sales_list(params)
+        headers = ["日期", "收入类别", "商品名称", "价格/折扣说明", "充值金额(元)", "充值收款方式",
+                   "销售收入①(元)", "收款方式①", "销售收入②(元)", "收款方式②", "客户名称", "备注",
+                   "商品图片链接", "录入人", "录入时间"]
+        table = []
+        for s in rows:
+            photos = s.get("photo_urls") or ""
+            if isinstance(photos, str) and photos.startswith("["):
+                try:
+                    arr = json.loads(photos)
+                    if isinstance(arr, list):
+                        photos = " | ".join(str(x) for x in arr)
+                except Exception:
+                    pass
+            table.append([
+                s.get("sale_date") or "", s.get("category") or "", s.get("product_name") or "",
+                s.get("price_note") or "",
+                float(s.get("recharge_amount") or 0), s.get("recharge_payment_method") or "",
+                float(s.get("sales_amount") or 0), s.get("payment_method") or "",
+                float(s.get("sales_amount2") or 0), s.get("payment_method2") or "",
+                s.get("customer_name") or "", s.get("note") or "", photos,
+                s.get("created_by") or "", s.get("created_at") or "",
+            ])
+
+        tail = ("_" + category) if category else ""
+        period = month or "全部"
+        if fmt == "xlsx":
+            payload = make_xlsx_bytes(headers, table)
+            ctype = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            filename = "销售明细_%s%s.xlsx" % (period, tail)
+        else:
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow(headers)
+            for r in table:
+                writer.writerow(["%.2f" % v if isinstance(v, float) else v for v in r])
+            payload = b"\xef\xbb\xbf" + buf.getvalue().encode("utf-8")
+            ctype = "text/csv; charset=utf-8"
+            filename = "销售明细_%s%s.csv" % (period, tail)
+        disp = "attachment; filename*=UTF-8''" + urllib.parse.quote(filename)
+        return self._send(200, payload, ctype, {"Content-Disposition": disp})
 
     def _export_csv(self):
         conn = get_db()
